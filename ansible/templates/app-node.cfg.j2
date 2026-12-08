@@ -1,0 +1,28 @@
+define host {
+    use                     linux-server
+    host_name               app-node
+    alias                   Target App Server
+    address                 {{ hostvars['app-node']['ansible_host'] }}
+    max_check_attempts      3
+    check_period            24x7
+    notification_interval   60
+    notification_period     24x7
+    contacts                nagiosadmin
+}
+
+define command {
+    command_name    restart_app_service
+    command_line    /usr/local/lib/nagios/plugins/restart_app_service.sh $SERVICESTATETYPE$ $SERVICESTATE$ $HOSTADDRESS$
+}
+
+define service {
+    use                     generic-service
+    host_name               app-node
+    service_description     HTTP Web Service
+    check_command           check_http
+    check_interval          1
+    retry_interval          1
+    max_check_attempts      2
+    event_handler           restart_app_service
+    event_handler_enabled   1
+}

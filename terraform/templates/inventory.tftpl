@@ -1,0 +1,8 @@
+[monitor]
+monitor-node ansible_host=${monitor_ip} ansible_user=ubuntu
+
+[app]
+app-node ansible_host=${app_ip} ansible_user=ubuntu
+
+[all:vars]
+ansible_ssh_common_args='-o StrictHostKeyChecking=no'

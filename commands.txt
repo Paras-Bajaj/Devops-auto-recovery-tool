@@ -1,0 +1,235 @@
+================================================================================
+
+OBSERVABLE & SELF-HEALING INFRASTRUCTURE - COMMAND RUNBOOK
+
+================================================================================
+
+
+
+Nodes & Endpoints:
+
+- Application Node (app-node): Public IP 3.237.104.237 | Private IP 172.31.13.157
+
+- Monitoring Node (monitor-node): Public IP 100.58.230.209
+
+- Live Website (via Nginx Load Balancer): http://3.237.104.237/
+
+- Nagios Web Dashboard: http://100.58.230.209/nagios4
+
+- SSH Key (from WSL): ~/.ssh/Terraform.pem
+
+
+
+================================================================================
+
+1. SSH ACCESS TO NODES (RUN FROM LOCAL WSL SHELL)
+
+================================================================================
+
+
+
+# Connect to app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237
+
+
+
+# Connect to monitor-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@100.58.230.209
+
+
+
+================================================================================
+
+2. START & CHECK SERVICES
+
+================================================================================
+
+
+
+# Start and enable Nginx and both backend services on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 '
+
+sudo systemctl enable --now nginx demo-backend@8081 demo-backend@8082
+
+systemctl is-active nginx demo-backend@8081 demo-backend@8082'
+
+
+
+# Start and enable Nagios4 and Apache2 on monitor-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@100.58.230.209 '
+
+sudo systemctl enable --now nagios4 apache2
+
+systemctl is-active nagios4 apache2'
+
+
+
+# Check listening ports on app-node (80, 8081, 8082)
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo ss -tulpn | grep -E ":80|:8081|:8082"'
+
+
+
+================================================================================
+
+3. DEPLOY / UPDATE WEBSITE FILES (index.html)
+
+================================================================================
+
+
+
+# Copy local index.html to app-node master and both backend web roots
+
+scp -i ~/.ssh/Terraform.pem index.html ubuntu@3.237.104.237:/tmp/index.html && \
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 '
+
+sudo cp /tmp/index.html /var/www/html/index.html &&
+
+sudo cp /tmp/index.html /var/www/backend1/index.html &&
+
+sudo cp /tmp/index.html /var/www/backend2/index.html &&
+
+sudo rm -f /tmp/index.html'
+
+
+
+# Test live webpage response (bypassing cache)
+
+curl -s -I -H "Cache-Control: no-cache" "http://3.237.104.237/?v=$(date +%s)" | head -n 5
+
+
+
+# Test each backend port directly on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 '
+
+curl -s -I http://127.0.0.1:8081 | head -n 2
+
+curl -s -I http://127.0.0.1:8082 | head -n 2'
+
+
+
+================================================================================
+
+4. DEMO TESTS: LOAD BALANCING, FAILOVER & AUTO-RECOVERY
+
+================================================================================
+
+
+
+--- TEST A: Backend Failure & Zero-Downtime Failover + Auto-Recovery ---
+
+# 1. Stop Backend 1 (Port 8081) on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo systemctl stop demo-backend@8081 && systemctl is-active demo-backend@8081 demo-backend@8082'
+
+
+
+# 2. Verify website stays online continuously (served by Backend 2 on 8082)
+
+for i in 1 2 3 4; do
+
+  curl -s -o /dev/null -w "Request $i -> HTTP %{http_code}\n" "http://3.237.104.237/?v=$(date +%s)-$i"
+
+done
+
+
+
+# 3. Watch Nagios detect CRITICAL on "Backend 1 Port 8081" (2/2 attempts)
+
+#    and trigger recover_ssh_backend!8081 automatically.
+
+
+
+# 4. Confirm Backend 1 recovered automatically and check recovery log
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 '
+
+systemctl is-active demo-backend@8081 demo-backend@8082
+
+sudo tail -n 10 /var/log/nagios_backend_recover.log'
+
+
+
+--- TEST B: Backend 2 Failure & Recovery ---
+
+# Stop Backend 2 (Port 8082)
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo systemctl stop demo-backend@8082'
+
+
+
+# Manual recovery (if needed before Nagios cycle)
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo systemctl start demo-backend@8081 demo-backend@8082'
+
+
+
+--- TEST C: Nginx Load Balancer Failure & Self-Healing ---
+
+# 1. Stop Nginx on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo systemctl stop nginx && systemctl is-active nginx'
+
+
+
+# 2. Watch Nagios detect CRITICAL on "Nginx Worker Processes" / "HTTP Web Service"
+
+#    and trigger restart_app_service event handler.
+
+
+
+# 3. Confirm Nginx is back online
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'systemctl is-active nginx'
+
+
+
+================================================================================
+
+5. LOGS, NAGIOS VALIDATION & TROUBLESHOOTING
+
+================================================================================
+
+
+
+# Validate Nginx config and reload safely on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo nginx -t && sudo systemctl reload nginx'
+
+
+
+# View live Nginx access and error logs on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo tail -n 20 /var/log/nginx/access.log /var/log/nginx/error.log'
+
+
+
+# View backend auto-recovery execution log on app-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@3.237.104.237 'sudo cat /var/log/nagios_backend_recover.log'
+
+
+
+# Validate Nagios configuration and reload on monitor-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@100.58.230.209 'sudo nagios4 -v /etc/nagios4/nagios.cfg && sudo systemctl reload nagios4'
+
+
+
+# View Nagios event handler & service state logs on monitor-node
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@100.58.230.209 'sudo grep -E "SERVICE ALERT|SERVICE EVENT HANDLER" /var/log/nagios4/nagios.log | tail -n 20'
+
+
+
+# Test SSH plugin connectivity from monitor-node to app-node as nagios user
+
+ssh -i ~/.ssh/Terraform.pem ubuntu@100.58.230.209 '
+
+sudo -u nagios /usr/lib/nagios/plugins/check_by_ssh -H 172.31.13.157 -l ubuntu -i /etc/nagios4/.ssh/id_ed25519 -o StrictHostKeyChecking=no -C "/usr/lib/nagios/plugins/check_tcp -H 127.0.0.1 -p 8081"'

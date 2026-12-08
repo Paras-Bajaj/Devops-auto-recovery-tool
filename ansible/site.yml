@@ -1,0 +1,120 @@
+---
+- name: Configure App Node
+  hosts: app
+  become: true
+  tasks:
+    - name: Install Nginx
+      apt:
+        name: nginx
+        state: present
+        update_cache: true
+
+    - name: Ensure Nginx is started and enabled
+      service:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Allow passwordless sudo for systemctl restart nginx to ubuntu user
+      copy:
+        dest: /etc/sudoers.d/nagios-nginx-restart
+        mode: "0440"
+        content: "ubuntu ALL=(root) NOPASSWD: /bin/systemctl restart nginx, /usr/bin/systemctl restart nginx\n"
+
+- name: Configure Nagios Monitor Node
+  hosts: monitor
+  become: true
+  vars:
+    nagios_ssh_dir: /etc/nagios4/.ssh
+    nagios_key_path: /etc/nagios4/.ssh/id_ed25519
+  tasks:
+    - name: Install Nagios Core, plugins, and Apache auth tools
+      apt:
+        name:
+          - nagios4
+          - monitoring-plugins
+          - apache2-utils
+        state: present
+        update_cache: true
+
+    - name: Set nagiosadmin password for Nagios web UI
+      command: htpasswd -bc /etc/nagios4/htpasswd.users nagiosadmin ChangeMe123!
+      args:
+        creates: /etc/nagios4/htpasswd.users
+
+    - name: Create SSH key directory for nagios user
+      file:
+        path: "{{ nagios_ssh_dir }}"
+        state: directory
+        owner: nagios
+        group: nagios
+        mode: "0700"
+
+    - name: Generate SSH keypair for self-healing remediation
+      openssh_keypair:
+        path: "{{ nagios_key_path }}"
+        type: ed25519
+        owner: nagios
+        group: nagios
+        mode: "0600"
+
+    - name: Read public key
+      slurp:
+        src: "{{ nagios_key_path }}.pub"
+      register: nagios_pub_key
+
+    - name: Authorize Nagios SSH public key on app-node
+      authorized_key:
+        user: ubuntu
+        key: "{{ nagios_pub_key.content | b64decode }}"
+      delegate_to: app-node
+    - name: Create custom Nagios plugins directory
+      file:
+        path: /usr/local/lib/nagios/plugins
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+
+    - name: Deploy event handler script
+      copy:
+        src: files/restart_app_service.sh
+        dest: /usr/local/lib/nagios/plugins/restart_app_service.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure self-heal log file exists with nagios ownership
+      file:
+        path: /var/log/nagios4/self_heal.log
+        state: touch
+        owner: nagios
+        group: nagios
+        mode: "0644"
+
+    - name: Ensure conf.d directory exists for Nagios4
+      file:
+        path: /etc/nagios4/conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Template app-node host, command, and event-handled service
+      template:
+        src: templates/app-node.cfg.j2
+        dest: /etc/nagios4/conf.d/app-node.cfg
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Validate Nagios configuration
+      command: nagios4 -v /etc/nagios4/nagios.cfg
+      changed_when: false
+
+    - name: Restart Nagios4 service
+      service:
+        name: nagios4
+        state: restarted
+        enabled: true
